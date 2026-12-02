@@ -61,7 +61,7 @@
 | 📡 **直播加速（实验性）** | 直播分片从多个节点竞速下载，并提前预取下一片，减少卡顿和转圈。默认关闭，在设置里打开 |
 | 🩺 **一键复制诊断信息** | 遇到问题时点一下，就能把排查需要的信息贴到 issue 里，里面没有下载地址和账号信息 |
 | 🔄 **客户端里更新和卸载** | 设置页里检查更新、一键卸载，确认后在“终端”里完成，结束后自动重新打开客户端 |
-| ↩️ **随时一键还原** | 安装前完整备份官方客户端，卸载时原样还原，不动账号和数据 |
+| ↩️ **随时一键还原** | 安装前备份官方客户端会被改动的几个文件（约 70 MB），卸载时原样还原，连官方签名一起，不动账号和数据 |
 | 🧰 **只用系统自带工具** | `python3`、`git` 和 `codesign`，不需要安装 Node.js |
 
 <p align="center"><img src="docs/images/system-settings.gif" alt="macOS 客户端设置页里的 BTR Desktop for macOS" width="49%"> <img src="docs/images/player-settings.gif" alt="macOS 客户端播放器设置里的线程撕裂者 CDN 和并发线程" width="49%"></p>
@@ -69,6 +69,11 @@
 <p align="center"><sub>左：客户端设置页里的 BTR 设置　右：播放器“更多播放设置”里的 CDN 和线程数<br>动图录于旧版本：新版设置页里没有“显示错误”“Debug 模式”，播放器菜单里的 BTR 设置收成了一行“线程撕裂者”，点开才展开</sub></p>
 
 ## 🆕 最近更新
+
+**2026.12.1.1**
+
+- **备份从约 400 MB 缩到约 70 MB**：安装时只重新签名客户端外层，里面的框架和辅助程序保持官方签名、一个字节都不动，所以备份只需要会被改动的四个文件（`app.asar`、`Info.plist`、主程序和外层的签名记录）。卸载时把它们放回去，客户端就是官方原版，官方签名也一起回来
+- **旧备份自动换掉**：之前做的整包备份会在下次安装或更新时用来把客户端还原成官方原版，然后换成小备份，不用手动处理
 
 **2026.11.23.2**（内置 BTR Desktop 2026.11.15.1-d1，直播核心同步网页版 `e3a0c3e`）
 
@@ -125,7 +130,7 @@
 
 3. **从程序坞或启动台**打开客户端，在 **设置 → BTR Desktop for macOS** 里调整
 
-脚本每次都会先拉取本仓库的最新代码再安装，内容可以直接查看 [install-mac.sh](install-mac.sh)。第一次安装会把官方客户端备份到 `~/Library/Application Support/BTR-Mac/backup/`（约 400 MB），卸载时用它还原。
+脚本每次都会先拉取本仓库的最新代码再安装，内容可以直接查看 [install-mac.sh](install-mac.sh)。第一次安装会把官方客户端里会被改动的几个文件（`app.asar`、`Info.plist`、主程序和外层的签名记录，约 70 MB）备份到 `~/Library/Application Support/BTR-Mac/backup/`，卸载时用它们还原。
 
 > [!TIP]
 > 改过名字或放在两个“应用程序”目录（`/Applications`、`~/Applications`）子文件夹里也没关系，脚本会用 Spotlight 找到；放在别的路径的话，用 `BTR_APP=/path/to/哔哩哔哩.app bash ~/btr-mac/install-mac.sh` 指定。
@@ -194,7 +199,7 @@ bash ~/btr-mac/install-mac.sh update
 bash ~/btr-mac/install-mac.sh uninstall
 ```
 
-卸载会用安装前的完整备份恢复官方客户端（包括苹果原签名），不删除账号、缓存和个人设置，然后清理 BTR 留下的东西：
+卸载会把安装前备份的原版文件放回去，恢复官方客户端（包括官方原签名），不删除账号、缓存和个人设置，然后清理 BTR 留下的东西：
 
 - `~/Library/Application Support/BTR-Mac` 里的备份、BTR 源码和日志
 - 客户端缓存（`~/Library/Application Support/bilibili/resource`）里带 BTR 的客户端副本，换回官方版本
@@ -273,7 +278,7 @@ bash ~/btr-mac/install-mac.sh
 ## ⚠️ 注意事项
 
 - **只从本仓库安装和更新**：本仓库的地址是 `https://github.com/Katsurama/Bilibili-thread-ripper-mac`（2026 年 10 月 22 日从旧用户名迁移过来）。更新时脚本会从 `~/btr-mac` 记录的地址下载代码并在你的电脑上运行，所以这个地址必须是本仓库。可以在终端运行 `git -C ~/btr-mac remote get-url origin` 确认；显示的不是上面的地址，就按[重新下载](#-重新下载)重新安装。更新到 2026.10.22.6 及以后的版本时，脚本会自动把旧地址改成新地址。
-- 本地签名后，macOS 不再认为这是哔哩哔哩官方签名的应用。备份里保留了原版，随时可以还原。
+- 本地签名只签客户端外层（主程序），里面的框架和辅助程序保持官方签名；但外层签名换了，macOS 不再认为这是哔哩哔哩官方签名的应用。备份里保留了外层的原版文件，随时可以还原。
 - 官方客户端会根据 `Resources/app-update.yml` 判断自己是否被重新安装，判断为重装就会恢复默认设置并重新下载热更新。安装、更新和卸载时脚本会同步这条记录（`~/Library/Application Support/bilibili/resource/.appInfo`），避免设置被重置。
 - 欢迎在 Issues 里补充其他 macOS / 客户端版本的测试结果（`bash ~/btr-mac/install-mac.sh status` 可以看到客户端和 BTR 的版本）。
 

@@ -2,7 +2,7 @@
 # BTR Desktop macOS 安装脚本
 #   ./install-mac.sh            拉取本仓库的最新版本后安装（已经装过就是更新）
 #   ./install-mac.sh update     同上
-#   ./install-mac.sh uninstall  还原官方客户端（用安装前的完整备份）
+#   ./install-mac.sh uninstall  还原官方客户端（用安装前备份的原版文件）
 #   ./install-mac.sh status     查看状态
 # 客户端设置页里的“安装更新 / 卸载 BTR”会以 --from-app <客户端进程号> 在后台调用本脚本：
 # 等客户端退出后，在“终端”里运行同一个操作（输出同时记到 ~/Library/Application Support/BTR-Mac/maintain.log），
@@ -154,25 +154,83 @@ sync_appinfo() {
 # 读 app.asar 的一项状态：文字原样输出（clientVersion），其余的回答有没有（installed：yes/no）。
 asar_field() { python3 -I "$PATCHER" status "$2" | python3 -I -c 'import json,sys;v=json.load(sys.stdin)[sys.argv[1]];print(v if isinstance(v,str) else "yes" if v else "no")' "$1"; }
 
+# 备份里只放安装会改动的文件：app.asar、Info.plist（ASAR 完整性记录在里面）、主程序和外层的签名记录，约 70 MB。
+# 重新签名只签外层（resign），里面的框架和辅助程序一个字节都不动，所以把这几个文件放回去就是官方原版，
+# 外层的官方签名也一起回来了。路径和客户端里的一样，备份就是一个只有这几个文件的 哔哩哔哩.app。
+backup_files() {
+  local exe
+  exe=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$PLIST") || return 1
+  printf '%s\n' Contents/Info.plist "Contents/MacOS/$exe" Contents/_CodeSignature/CodeResources Contents/Resources/app.asar
+}
+# 2026.12.1.1 之前备份的是整个客户端（约 400 MB）：那时重新签名连里面的框架一起签了，只放回几个文件还原不了。
+full_backup() { [ -d "$BACKUP/Contents/Frameworks" ]; }
+
 make_backup() {
+  local state; state="$(asar_field installed "$ASAR" 2>/dev/null || true)"
+  # 读不出来不等于“没装 BTR”，下面要删旧备份，必须先停下。
+  case "$state" in yes|no) ;; *) die "读不出当前客户端的状态（需要 python3），没有做任何修改" ;; esac
   if [ -d "$BACKUP" ]; then
     local backup_version app_version
     backup_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$BACKUP/Contents/Info.plist")
     app_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$PLIST")
-    if [ "$backup_version" = "$app_version" ]; then return; fi
-    [ "$(asar_field installed "$ASAR")" = "no" ] || die "客户端版本（${app_version}）和备份（${backup_version}）不一致，且当前客户端已含 BTR。请重新安装官方客户端后再运行。"
-    say "官方客户端已更新到 ${app_version}，替换旧备份"
+    if [ "$backup_version" = "$app_version" ]; then
+      full_backup || return 0
+      # 旧的整包备份换成小备份。客户端装着 BTR 时，里面的框架也被旧版本重新签过名，先用整包备份把客户端换回官方原版。
+      if [ "$state" = "yes" ]; then
+        say "把约 400 MB 的整包备份换成小备份：先用它把客户端还原成官方原版"
+        restore_client
+        state="$(asar_field installed "$ASAR" 2>/dev/null || true)"
+        [ "$state" = "no" ] || die "用整包备份还原后，没能确认客户端已不含 BTR，备份保留在 ${BACKUP}"
+      fi
+      say "删除旧的整包备份"
+    else
+      [ "$state" = "no" ] || die "客户端版本（${app_version}）和备份（${backup_version}）不一致，且当前客户端已含 BTR。请重新安装官方客户端后再运行。"
+      say "官方客户端已更新到 ${app_version}，替换旧备份"
+    fi
     rm -rf "$BACKUP"
   fi
-  [ "$(asar_field installed "$ASAR")" = "no" ] || die "当前客户端已含 BTR 但没有备份，请先重新安装官方客户端"
+  [ "$state" = "no" ] || die "当前客户端已含 BTR 但没有备份，请先重新安装官方客户端"
   codesign --verify --deep --strict "$APP" 2>/dev/null || say "注意：当前客户端签名校验未通过，备份仍会继续"
-  say "备份官方客户端到 ${BACKUP}（约 400 MB，只做一次）"
-  mkdir -p "$(dirname "$BACKUP")"
+  local files file
+  files="$(backup_files)" || die "读不出客户端的主程序名，客户端没有改动"
+  say "备份官方客户端会被改动的几个文件到 ${BACKUP}（约 70 MB）"
   # 上次备份中断留下的半成品要先删掉：ditto 会合并进已有目录，旧文件会混进备份。
   rm -rf "$BACKUP.tmp"
-  # 不写成 a && b：set -e 不管 && 前面那一步的失败，脚本会带着残缺的备份往下走。
-  ditto "$APP" "$BACKUP.tmp" || { rm -rf "$BACKUP.tmp"; die "备份失败（磁盘空间不够？），客户端没有改动"; }
+  while IFS= read -r file; do
+    [ -e "$APP/$file" ] || continue
+    # 不写成 a && b：set -e 不管 && 前面那一步的失败，脚本会带着残缺的备份往下走。
+    { mkdir -p "$(dirname "$BACKUP.tmp/$file")" && ditto "$APP/$file" "$BACKUP.tmp/$file"; } \
+      || { rm -rf "$BACKUP.tmp"; die "备份失败（磁盘空间不够？），客户端没有改动"; }
+  done <<< "$files"
   mv "$BACKUP.tmp" "$BACKUP"
+}
+
+# 用备份在客户端旁边拼出一份官方客户端，再用改名换下当前的客户端：删除和复制几百 MB 要时间，
+# 中途被打断的话“应用程序”里就没有客户端了，改名是一瞬间的事。
+# 小备份：先克隆当前的客户端（APFS 上不复制数据、不占空间），再把备份的几个文件盖上去（ditto 合并进已有目录）。
+# 旧的整包备份：直接复制整个。
+restore_client() {
+  local restore old
+  restore="$(dirname "$APP")/.btr-restore.app"
+  rm -rf "$restore"
+  if full_backup; then ditto "$BACKUP" "$restore"
+  else ditto --clone "$APP" "$restore" && ditto "$BACKUP" "$restore"
+  fi || { rm -rf "$restore"; die "复制备份失败（磁盘空间不够？），客户端没有改动"; }
+  # 备份带着下载时的隔离标记，新复制出来的应用第一次执行会被系统检查；和安装时一样去掉它。
+  # 去标记会改 ctime，所以必须在计算版本记录之前做。改名不会改变里面文件的 ctime。
+  xattr -dr com.apple.quarantine "$restore" 2>/dev/null || true
+  sync_appinfo "$restore"
+  old="$(dirname "$APP")/.btr-old.app"
+  rm -rf "$old"
+  mv "$APP" "$old"
+  # 换不进去就把原来的客户端放回原处，不能让它留在隐藏的 .btr-old.app 里。
+  if ! mv "$restore" "$APP"; then
+    mv "$old" "$APP" || die "还原失败，客户端现在在 ${old}，请把它改名回 ${APP}"
+    # 版本记录刚按还原副本写过，改回放回原处的这个客户端的值，否则下次启动设置会恢复默认。
+    rm -rf "$restore"; sync_appinfo
+    die "还原失败，客户端没有改动，备份保留在 ${BACKUP}"
+  fi
+  rm -rf "$old"
 }
 
 # BTR 的代码随本仓库一起发布（desktop/dist），只装在 Mac 上测过的这一份。
@@ -186,8 +244,10 @@ resign() {
   local hash
   hash=$(python3 -I "$PATCHER" header-hash "$ASAR")
   /usr/libexec/PlistBuddy -c "Set :ElectronAsarIntegrity:Resources/app.asar:hash $hash" "$PLIST" 2>/dev/null || true
+  # 只签外层（不加 --deep）：改动的只有 app.asar 和 Info.plist，签名记录在外层；里面的框架和辅助程序保持官方签名，
+  # 备份也就只需要外层的这几个文件（见 backup_files）。
   # 失败时不能让 set -e 悄悄退出：app.asar 已经换掉，签名不对的客户端打不开，必须告诉用户怎么还原。
-  codesign --force --deep --sign - "$APP" || die "重新签名失败，请运行 install-mac.sh uninstall 还原"
+  codesign --force --sign - "$APP" || die "重新签名失败，请运行 install-mac.sh uninstall 还原"
   codesign --verify --deep "$APP" || die "签名校验失败，请运行 install-mac.sh uninstall 还原"
   xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 }
@@ -238,27 +298,9 @@ uninstall() {
   [ -d "$BACKUP" ] || die "没有找到备份，无法还原。可以从官网重新下载安装官方客户端。"
   check_writable
   remember_appinfo force
-  say "用备份还原官方客户端（保留原始苹果签名）"
-  local restore; restore="$(dirname "$APP")/.btr-restore.app"
-  rm -rf "$restore"
-  ditto "$BACKUP" "$restore" || { rm -rf "$restore"; die "复制备份失败（磁盘空间不够？），客户端没有改动"; }
-  # 备份带着下载时的隔离标记，新复制出来的应用第一次执行会被系统检查；和安装时一样去掉它。
-  # 去标记会改 ctime，所以必须在计算版本记录之前做。改名不会改变里面文件的 ctime。
-  xattr -dr com.apple.quarantine "$restore" 2>/dev/null || true
-  sync_appinfo "$restore"
-  # 用改名来换：删除 400 MB 要一两秒，中途被打断的话 /Applications 里就没有客户端了。
-  local old; old="$(dirname "$APP")/.btr-old.app"
-  rm -rf "$old"
-  mv "$APP" "$old"
-  # 换不进去就把原来的客户端放回原处，不能让它留在隐藏的 .btr-old.app 里。
-  if ! mv "$restore" "$APP"; then
-    mv "$old" "$APP" || die "还原失败，客户端现在在 ${old}，请把它改名回 ${APP}"
-    # 版本记录刚按还原副本写过，改回放回原处的这个客户端的值，否则下次启动设置会恢复默认。
-    rm -rf "$restore"; sync_appinfo
-    die "还原失败，客户端没有改动，备份保留在 ${BACKUP}"
-  fi
-  rm -rf "$old"
-  # 还原后的客户端就是备份本身的副本，确认它已就位且不含 BTR 后，清理 BTR 留下的文件；下次安装会重新备份。
+  say "用备份还原官方客户端（保留官方原签名）"
+  restore_client
+  # 还原后的客户端用的是备份里的原版文件，确认它已就位且不含 BTR 后，清理 BTR 留下的文件；下次安装会重新备份。
   if [ -f "$ASAR" ] && [ "$(asar_field installed "$ASAR")" = "no" ]; then
     clean_client_cache
     cleanup_data
