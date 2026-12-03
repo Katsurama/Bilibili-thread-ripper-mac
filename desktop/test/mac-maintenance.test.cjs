@@ -67,15 +67,37 @@ function officialAsar(version) {
 }
 
 // A real, signed bundle around a copy of /usr/bin/true, so codesign and the integrity record run for real.
+// It has a helper app inside, signed with the hardened runtime like the official helpers: signing the client
+// again with --deep would drop that flag and change the helper's bytes, which the tests look for.
 function signedClient(app, version) {
   const { execFileSync } = require("node:child_process");
   const official = officialAsar(version), asar = path.join(app, "Contents/Resources/app.asar");
+  const helperApp = path.join(app, "Contents/Frameworks/bilibili Helper.app"), helper = path.join(helperApp, "Contents/MacOS/bilibili Helper");
   fs.mkdirSync(path.join(app, "Contents/Resources"), { recursive: true }); fs.mkdirSync(path.join(app, "Contents/MacOS"));
+  fs.mkdirSync(path.dirname(helper), { recursive: true });
+  fs.copyFileSync("/usr/bin/true", helper);
+  fs.writeFileSync(path.join(helperApp, "Contents/Info.plist"), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.bilibili.bilibiliPC.helper</string><key>CFBundleExecutable</key><string>bilibili Helper</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n');
+  execFileSync("codesign", ["--force", "--options", "runtime", "--sign", "-", helperApp], { stdio: "pipe" });
   fs.copyFileSync("/usr/bin/true", path.join(app, "Contents/MacOS/bilibili"));
   fs.writeFileSync(path.join(app, "Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.bilibili.bilibiliPC</string><key>CFBundleExecutable</key><string>bilibili</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>${version}</string><key>ElectronAsarIntegrity</key><dict><key>Resources/app.asar</key><dict><key>algorithm</key><string>SHA256</string><key>hash</key><string>0</string></dict></dict></dict></plist>\n`);
   fs.writeFileSync(asar, official);
-  execFileSync("codesign", ["--force", "--deep", "--sign", "-", app], { stdio: "pipe" });
-  return { official, asar };
+  execFileSync("codesign", ["--force", "--options", "runtime", "--sign", "-", app], { stdio: "pipe" });
+  return { official, asar, helper };
+}
+
+// Every file and link under a bundle, with its contents, to compare a client with the one it was before.
+function tree(root) {
+  const out = {};
+  const walk = dir => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const full = path.join(dir, name), rel = path.relative(root, full), stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) out[rel] = "-> " + fs.readlinkSync(full);
+      else if (stat.isDirectory()) walk(full);
+      else out[rel] = fs.readFileSync(full).toString("base64");
+    }
+  };
+  walk(root);
+  return out;
 }
 
 // macOS only: the script uses PlistBuddy, ditto and xattr.
@@ -140,11 +162,16 @@ test("a fresh download installs into an official client and uninstalls back to i
   const clone = path.join(dir, "btr-mac"), app = path.join(dir, "Applications/哔哩哔哩.app"), data = path.join(dir, "data");
   fs.mkdirSync(clone);
   execSync(`git -C "${repo}" ls-files -z | (cd "${repo}" && xargs -0 tar -cf -) | tar -x -C "${clone}"`);
-  const { official, asar } = signedClient(app, "1.20.0");
+  const { official, asar, helper } = signedClient(app, "1.20.0"), before = tree(app);
   const env = { ...process.env, BTR_APP: app, BTR_DATA: data, BTR_CLIENT_RESOURCE: path.join(dir, "resource") };
   const run = (...args) => execFileSync("/bin/bash", [path.join(clone, "install-mac.sh"), ...args], { env, stdio: "pipe", encoding: "utf8" });
   // --pulled: the files are already the ones under test; without it the script first pulls main from GitHub.
   run("install", "--pulled");
+  assert.deepEqual(Object.keys(tree(path.join(data, "backup/哔哩哔哩.app"))).sort(),
+    ["Contents/Info.plist", "Contents/MacOS/bilibili", "Contents/Resources/app.asar", "Contents/_CodeSignature/CodeResources"],
+    "the backup holds only the files the install changes");
+  assert.equal(fs.readFileSync(helper).toString("base64"), before["Contents/Frameworks/bilibili Helper.app/Contents/MacOS/bilibili Helper"],
+    "only the outer bundle is signed again: the helper keeps its own signature");
   const status = JSON.parse(run("status").split("\n")[0]).installed;
   assert.equal(status.version, JSON.parse(fs.readFileSync(path.join(repo, "desktop/desktop.json"))).version);
   assert.equal(status.macVersion, JSON.parse(fs.readFileSync(path.join(repo, "mac-version.json"))).version);
@@ -156,7 +183,41 @@ test("a fresh download installs into an official client and uninstalls back to i
   run("install", "--pulled"); // again, as an update does
   run("uninstall");
   assert.deepEqual(fs.readFileSync(asar), official);
+  assert.deepEqual(tree(app), before, "every file is the official one again, signatures included");
+  execFileSync("codesign", ["--verify", "--deep", "--strict", app], { stdio: "pipe" });
+  assert.deepEqual(fs.readdirSync(path.dirname(app)), ["哔哩哔哩.app"], "no restore copy or old client left beside it");
   assert.ok(!fs.existsSync(data), "backup and data removed");
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Before 2026.12.1.1 the backup was the whole client and the install signed everything inside again (--deep).
+// The next install or update puts the whole client back from that backup, keeps only the small one, and installs again.
+test("an old whole-client backup is swapped for the small one, with the helpers' own signatures put back", { skip: process.platform !== "darwin" }, () => {
+  const os = require("node:os"), { execFileSync } = require("node:child_process");
+  const repo = path.resolve(__dirname, "../.."), dir = fs.mkdtempSync(path.join(os.tmpdir(), "btr-migrate-"));
+  const app = path.join(dir, "Applications/哔哩哔哩.app"), data = path.join(dir, "data"), backup = path.join(data, "backup/哔哩哔哩.app");
+  const { asar, helper } = signedClient(app, "1.20.0"), before = tree(app);
+  // What an older install-mac.sh left: a copy of the whole client, and the client patched and signed with --deep.
+  fs.mkdirSync(path.dirname(backup), { recursive: true }); fs.writeFileSync(path.join(data, ".btr-mac-data"), "");
+  execFileSync("ditto", [app, backup]);
+  execFileSync("python3", ["-I", path.join(repo, "btr_mac.py"), "patch", path.join(backup, "Contents/Resources/app.asar"), path.join(repo, "desktop/dist/desktop.js"), asar, repo]);
+  const hash = execFileSync("python3", ["-I", path.join(repo, "btr_mac.py"), "header-hash", asar], { encoding: "utf8" }).trim();
+  execFileSync("/usr/libexec/PlistBuddy", ["-c", `Set :ElectronAsarIntegrity:Resources/app.asar:hash ${hash}`, path.join(app, "Contents/Info.plist")]);
+  execFileSync("codesign", ["--force", "--deep", "--sign", "-", app], { stdio: "pipe" });
+  const key = "Contents/Frameworks/bilibili Helper.app/Contents/MacOS/bilibili Helper";
+  assert.notEqual(fs.readFileSync(helper).toString("base64"), before[key], "the old install changed the helper");
+
+  const env = { ...process.env, BTR_APP: app, BTR_DATA: data, BTR_CLIENT_RESOURCE: path.join(dir, "resource") };
+  const run = (...args) => execFileSync("/bin/bash", [path.join(repo, "install-mac.sh"), ...args], { env, stdio: "pipe", encoding: "utf8" });
+  run("install", "--pulled");
+  assert.ok(!fs.existsSync(path.join(backup, "Contents/Frameworks")), "the whole-client backup is gone");
+  assert.ok(fs.existsSync(path.join(backup, "Contents/Resources/app.asar")), "the small backup is in its place");
+  assert.equal(fs.readFileSync(helper).toString("base64"), before[key], "the helper is the official one again");
+  assert.ok(JSON.parse(run("status").split("\n")[0]).installed, "and BTR is installed");
+  execFileSync("codesign", ["--verify", "--deep", app], { stdio: "pipe" });
+  assert.deepEqual(fs.readdirSync(path.dirname(app)), ["哔哩哔哩.app"], "no restore copy or old client left beside it");
+  run("uninstall");
+  assert.deepEqual(tree(app), before, "uninstall gets the official client back from the small backup");
   fs.rmSync(dir, { recursive: true });
 });
 
