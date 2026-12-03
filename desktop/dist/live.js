@@ -91,6 +91,88 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     return output;
   }
 
+  // The bytes the compatibility mode delivered, kept in memory (native-range-transport.js).
+  // Bilibili's player empties its whole buffer when it seeks to a place it has not buffered,
+  // what lies after the old position included, and then asks for the same bytes again.
+  //
+  // Each file (the key) keeps byte ranges that never overlap: new bytes only fill the gaps,
+  // so 1-4 and then 2-5 are held once. A request is answered only when the ranges hold every
+  // byte of it; otherwise it is downloaded as before. Past the limit, the ranges used least
+  // recently go first. Bytes go in and come out as copies: the caller keeps its own buffer.
+  function createRangeCache(limitBytes) {
+    const limit = Math.max(0, Number(limitBytes) || 0);
+    const files = new Map();
+    let size = 0, clock = 0;
+    function drop(key) {
+      const file = files.get(key);
+      if (!file) return;
+      for (const piece of file.pieces) size -= piece.bytes.byteLength;
+      files.delete(key);
+    }
+    function evict() {
+      while (size > limit) {
+        let oldest = null, owner = null;
+        for (const [key, file] of files) {
+          for (const piece of file.pieces) if (!oldest || piece.used < oldest.used) { oldest = piece; owner = key; }
+        }
+        if (!oldest) return;
+        const file = files.get(owner);
+        file.pieces.splice(file.pieces.indexOf(oldest), 1);
+        size -= oldest.bytes.byteLength;
+        if (!file.pieces.length) files.delete(owner);
+      }
+    }
+    return {
+      // The bytes from start to end (both included) and the file's length, or null.
+      get(key, start, end) {
+        const file = files.get(key);
+        if (!file || !(end >= start) || end >= file.total) return null;
+        const output = new Uint8Array(end - start + 1), used = [];
+        let at = start;
+        for (const piece of file.pieces) {
+          if (piece.end < at) continue;
+          if (piece.start > at) return null;
+          const to = Math.min(piece.end, end);
+          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
+          used.push(piece);
+          at = to + 1;
+          if (at > end) break;
+        }
+        if (at <= end) return null;
+        clock += 1;
+        for (const piece of used) piece.used = clock;
+        return { bytes: output, total: file.total };
+      },
+      put(key, start, bytes, total) {
+        const end = start + bytes.byteLength - 1;
+        if (!bytes.byteLength || bytes.byteLength > limit || !Number.isSafeInteger(total) || end >= total) return;
+        let file = files.get(key);
+        // Another length is another file: what was kept of the old one is no use.
+        if (file && file.total !== total) { drop(key); file = null; }
+        if (!file) { file = { total, pieces: [] }; files.set(key, file); }
+        clock += 1;
+        const gaps = [];
+        let at = start;
+        for (const piece of file.pieces) {
+          if (piece.end < at) continue;
+          if (piece.start > end) break;
+          if (piece.start > at) gaps.push([at, piece.start - 1]);
+          at = Math.max(at, piece.end + 1);
+          if (at > end) break;
+        }
+        if (at <= end) gaps.push([at, end]);
+        for (const [from, to] of gaps) {
+          file.pieces.push({ start: from, end: to, bytes: bytes.slice(from - start, to - start + 1), used: clock });
+          size += to - from + 1;
+        }
+        file.pieces.sort((a, b) => a.start - b.start);
+        evict();
+      },
+      clear() { files.clear(); size = 0; },
+      get size() { return size; }
+    };
+  }
+
   function isBilibiliMediaUrl(value) {
     try {
       const url = new URL(value, root.location?.href);
@@ -176,6 +258,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
 
   root.__BILI_RANGE_CORE__ = Object.freeze({
     concatChunks,
+    createRangeCache,
     formatSpeed,
     isBilibiliMediaUrl,
     normalizeCdnHost,
@@ -245,7 +328,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   }
 
   function segmentNumber(name) {
-    const match = /(\d+)\.m4s$/i.exec(String(name || ""));
+    const match = /(\d+)\.m4s$/i.exec(String(name || "").split(/[?#]/, 1)[0]);
     return match ? Number(match[1]) : 0;
   }
 
@@ -273,6 +356,39 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       duration = 0;
     }
     return { mapUrl, segments, lastNum: segments.at(-1)?.num || 0 };
+  }
+
+  // A finished recording (a replay on the clip pages) rather than a live window: it says it
+  // ends, or calls itself VOD. The live module leaves these alone; the replay module takes them.
+  function isVodPlaylist(text) {
+    return /^#EXT-X-ENDLIST\b/m.test(String(text || "")) || /^#EXT-X-PLAYLIST-TYPE:\s*VOD\b/im.test(String(text || ""));
+  }
+
+  // A replay playlist: like parseM3u8, but every segment keeps its place and its start time,
+  // whatever its file is called (.m4s or .ts), so a request for one can tell what comes next.
+  function parseVodPlaylist(text, playlistUrl) {
+    const parsed = parseM3u8(text, playlistUrl);
+    let start = 0;
+    const segments = parsed.segments.map((segment, index) => {
+      const item = { url: segment.url, index, start, duration: segment.duration };
+      start += segment.duration;
+      return item;
+    });
+    return { mapUrl: parsed.mapUrl, segments, duration: start };
+  }
+
+  // The segments to fetch ahead of the one at `index`: everything up to `seconds` of video
+  // after it, at most `limit` of them.
+  function segmentsAhead(segments, index, seconds, limit) {
+    const list = [];
+    const from = segments[index];
+    if (!from) return list;
+    const until = from.start + from.duration + Math.max(0, Number(seconds) || 0);
+    for (let i = index + 1; i < segments.length && list.length < limit; i += 1) {
+      if (segments[i].start >= until) break;
+      list.push(segments[i]);
+    }
+    return list;
   }
 
   // Node health for one live stream. Live pieces are one second long, so the pool acts
@@ -349,8 +465,11 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     isLivePlaylistUrl,
     isLiveSegmentUrl,
     isP2pUrl,
+    isVodPlaylist,
     parseM3u8,
+    parseVodPlaylist,
     segmentNumber,
+    segmentsAhead,
     unwrapProxyUrl
   });
 })(globalThis);
@@ -364,6 +483,8 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   // every bilibili page, so the hostname decides. The dev fixtures run on 127.0.0.1 and
   // opt in explicitly.
   if (!/^live\.bilibili\.com$/i.test(root.location?.hostname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
+  // The clip pages (/web-cut/) play finished recordings, which are replay-hook.js's job.
+  if (/^\/web-cut(?:\/|$)/i.test(root.location?.pathname || "") && root.__BTR_TEST_ALLOW_LIVE__ !== true) return;
 
   const CHANNEL = "__BILI_RANGE_ACCELERATOR_V1__";
   const INSTALL_FLAG = "__biliThreadRipperLiveInstalled";
@@ -409,7 +530,6 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     version: "2026.11.15.1-d1",
     architecture: "live-segment-ripper",
     mode: "live",
-    playerState: "waiting",
     quality: "直播",
     bufferedAhead: 0,
     acceleratedRequests: 0,
@@ -434,22 +554,41 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     events.push({ at: Math.round(performance.now()), level, what, detail: String(detail).slice(0, 200) });
     if (events.length > 60) events.shift();
   }
-  const activeTransfers = new Map();
-  let transferSequence = 1;
+  let activeTransfers = 0;
+  // Bytes received in the last second, including transfers shorter than one panel poll.
+  const byteBuckets = new Map();
+  function recordBytes(count) {
+    const tick = Math.floor(performance.now() / 100);
+    byteBuckets.set(tick, (byteBuckets.get(tick) || 0) + count);
+    schedulePublish();
+  }
   let publishTimer = null;
-  function publish() {
-    clearTimeout(publishTimer);
-    publishTimer = null;
-    const now = Date.now();
-    stats.activeThreads = activeTransfers.size;
-    stats.totalSpeedBps = Math.round([...activeTransfers.values()].reduce((sum, item) => now - item.at < 2000 ? sum + item.bps : sum, 0));
+  function getStats() {
+    const tick = Math.floor(performance.now() / 100);
+    let bytes = 0;
+    for (const [at, count] of byteBuckets) {
+      if (tick - at >= 10) byteBuckets.delete(at);
+      else bytes += count;
+    }
+    stats.activeThreads = activeTransfers;
+    stats.totalSpeedBps = bytes;
     if (context) {
       stats.cdnHosts = context.pool.status();
       stats.discoveredCdns = stats.cdnHosts.length;
       stats.healthyCdns = stats.cdnHosts.filter((item) => item.state === "healthy").length;
       stats.blockedCdns = stats.cdnHosts.filter((item) => ["blocked", "banned"].includes(item.state)).length;
     }
-    root.postMessage({ channel: CHANNEL, type: "stats", payload: { ...stats } }, "*");
+    let playerState = "waiting";
+    if (settingsLoaded && !liveOn()) playerState = "disabled";
+    else if (liveOn() && typeof root.document?.querySelectorAll === "function"
+      && Array.from(root.document.querySelectorAll("video")).some((video) => core.isLivePlaylistUrl(video.currentSrc))) playerState = "native-hls";
+    else if (context) playerState = "ready";
+    return { ...stats, playerState };
+  }
+  function publish() {
+    clearTimeout(publishTimer);
+    publishTimer = null;
+    root.postMessage({ channel: CHANNEL, type: "stats", payload: getStats() }, "*");
   }
   function schedulePublish() {
     if (!publishTimer) publishTimer = setTimeout(publish, 250);
@@ -490,7 +629,6 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     const extra = settings.mode === "custom" ? settings.customHosts : core.KNOWN_FMP4_HOSTS;
     for (const host of extra) if (host !== origin) pool.add(host, false);
     context = { key, pool, cache: new Map(), lastNum: 0, mapUrl: "", probing: false, speculativeMisses: 0, prefetchQueue: [], inflightPrefetch: 0, urgentInflight: 0, abort: new AbortController() };
-    stats.playerState = "ready";
     remember("info", "took over", origin ? `stream from ${origin}` : "");
     schedulePublish();
     return context;
@@ -541,8 +679,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
 
   async function attemptSegment(ctx, url, host, signal) {
     const startedAt = performance.now();
-    const transferId = transferSequence++;
-    activeTransfers.set(transferId, { at: Date.now(), bps: 0 });
+    activeTransfers += 1;
     schedulePublish();
     let received = 0;
     try {
@@ -573,11 +710,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
           }
           chunks.push(value);
           received += value.byteLength;
-          const item = activeTransfers.get(transferId);
-          if (item) {
-            item.bps = received * 1000 / Math.max(1, performance.now() - startedAt);
-            item.at = Date.now();
-          }
+          recordBytes(value.byteLength);
         }
         clearTimeout(firstByteTimer);
       } else {
@@ -585,6 +718,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
         firstByteMs = performance.now() - startedAt;
         chunks.push(body);
         received = body.byteLength;
+        recordBytes(received);
       }
       if (signal?.aborted) throw new DOMException("已取消", "AbortError");
       if (received <= 0) throw new Error("直播分片为空");
@@ -601,7 +735,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       if (error?.name !== "AbortError" && Number(error?.status) !== 404) ctx.pool.failure(host, received);
       throw error;
     } finally {
-      activeTransfers.delete(transferId);
+      activeTransfers -= 1;
       schedulePublish();
     }
   }
@@ -703,8 +837,11 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     if (!liveOn() || requestedKey !== latestPlaylistKey) return;
     // Only fMP4 media playlists: a master playlist or a TS stream is not the module's business.
     if (/#EXT-X-STREAM-INF/.test(text) || !/#EXT-X-MAP/.test(text)) return;
+    // A finished recording is no live window: prefetching "the announced window" of one would
+    // queue hours of segments.
+    if (core.isVodPlaylist(text)) return;
     const parsed = core.parseM3u8(text, playlistUrl);
-    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(segment.name))) return;
+    if (!parsed.segments.length || !parsed.segments.every((segment) => /\.m4s$/i.test(new URL(segment.url).pathname))) return;
     const ctx = contextFor(playlistUrl);
     ctx.lastNum = Math.max(ctx.lastNum, parsed.lastNum);
     if (parsed.mapUrl) {
@@ -724,8 +861,9 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
         pending += 1;
       }
     }
-    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6) {
-      const last = parsed.segments.at(-1);
+    const last = parsed.segments.at(-1);
+    // A signed segment can have a different query for every sequence number.
+    if (!pending && parsed.lastNum > 0 && ctx.speculativeMisses < 6 && !new URL(last.url).search) {
       const nextUrl = last.url.replace(`${last.num}.m4s`, `${last.num + 1}.m4s`);
       if (!ctx.cache.has(nextUrl)) {
         enqueuePrefetch(ctx, nextUrl, {
@@ -803,9 +941,10 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   }
 
   root.fetch = function (input, init) {
+    if (!liveOn()) return nativeFetch(input, init);
     let url = "";
-    try { url = input instanceof Request ? input.url : String(input); } catch (_error) {}
-    if (!liveOn() || !url) return nativeFetch(input, init);
+    try { url = new URL(input instanceof Request ? input.url : input, root.document?.baseURI || root.location?.href).href; }
+    catch (_error) { return nativeFetch(input, init); }
     const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET") return nativeFetch(input, init);
     const rewritten = rewriteUrl(url);
@@ -864,7 +1003,6 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       }
       if (!liveOn()) {
         dropContext();
-        stats.playerState = "disabled";
       } else if (previous.mode !== settings.mode || previous.customHosts.join() !== settings.customHosts.join()) {
         // A new CDN choice means a new node pool; the next playlist builds it.
         dropContext();
@@ -883,7 +1021,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
         cached: context.cache.size,
         hosts: context.pool.status()
       },
-      getStats: () => ({ ...stats }),
+      getStats,
       getEvents: () => events.map((event) => ({ ...event })),
       version: "2026.11.15.1-d1"
     })
@@ -997,6 +1135,17 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
     [/直播分片长度不对：?\s*收到\s*([^，,]*?)\s*[，,]\s*应为\s*/g, "live segment length wrong: got $1, expected "],
     [/没有可用直播节点/g, "no usable live node"],
     [/直播分片总超时/g, "live segment timed out"],
+    // Replay: replay-hook.js, on the live clip pages.
+    [/回放节点探测超时/g, "replay node probe timed out"],
+    [/回放分片响应异常：?\s*/g, "replay segment failed: "],
+    [/回放分片只返回了一部分/g, "replay segment came back partial"],
+    [/回放分片首字节超时/g, "replay segment first byte timed out"],
+    [/回放分片为空/g, "replay segment empty"],
+    [/回放分片长度不对：?\s*收到\s*([^，,]*?)\s*[，,]\s*应为\s*/g, "replay segment length wrong: got $1, expected "],
+    [/没有可用的回放节点/g, "no usable replay node"],
+    [/回放分片总超时/g, "replay segment timed out"],
+    [/回放位置已改变/g, "replay position changed"],
+    [/回放加速已关闭/g, "replay acceleration off"],
     [/直播/g, "live"],
     // 自动线程数: idm-downloader.js, and the stalls native-mse-player.js reports to it.
     [/开头已经跟上，?\s*线程数降到\s*(\d+)/g, "start caught up, down to $1"],
@@ -1483,6 +1632,8 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       return pairs([
         ["transport", `revision ${count(p.transportRevision)}, quality guard ${yesNo(bool(p.nativeQualityGuard))} (revision ${count(p.qualityGuardRevision)})`],
         ["ranges", `${count(p.acceleratedRanges)} served, ${count(p.failedRanges)} failed, ${count(p.activeRequests)} active`],
+        ["peer loading", word(p.peerLoading)],
+        ["memory", `${count(p.memoryRanges)} ranges from memory (${size(p.memoryRangeBytes)}), ${size(p.memoryBytes)} kept`],
         ["switch requests", count(p.nativeSwitchRequests)],
         ["switch pending", yesNo(bool(p.nativeSwitchPending))],
         ["quality pick", `downloaded ${downloaded > 0 ? qn(downloaded) : "n/a"}, ${menuState(video.nativeQuality)}, core now/target/rendered ${word(p.nativeQuality)}`],
@@ -1829,9 +1980,11 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   copy.setAttribute("role", "button"); copy.tabIndex = 0;
   function diagnostics() {
     const live = root.__biliThreadRipperLiveDebug, perf = root.performance;
+    const baseVersion = live.getStats().version;
+    const version = root.__BTR_MAC_VERSION__ ? `${root.__BTR_MAC_VERSION__} (base ${baseVersion})` : baseVersion;
     return String(root.__BTR_DIAGNOSTIC_REPORT__.render({
       capturedAt: Date.now(), timeOrigin: perf.timeOrigin, now: perf.now(),
-      btr: { version: live.getStats().version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
+      btr: { version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
       env: { userAgent: root.navigator.userAgent, language: root.navigator.language, viewport: `${root.innerWidth}x${root.innerHeight}`, page: `${root.location.origin}${root.location.pathname}` },
       settings: { enabled: true, liveEnabled: allowed && enabled }, site: null, video: null, stats: null, autoThreads: null, media: [],
       live: [{ frame: "top", timeOriginDelta: 0, stats: live.getStats(), context: live.getContext?.() ?? null, events: live.getEvents?.() ?? [] }], readErrors: []

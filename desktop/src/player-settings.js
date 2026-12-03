@@ -38,9 +38,10 @@
   function diagnostics() {
     const readErrors = [];
     const read = (name, fact, fallback = null) => { try { return fact(); } catch (error) { readErrors.push(`${name}: ${String(error?.message || error).slice(0, 160)}`); return fallback; } };
+    const version = root.__BTR_MAC_VERSION__ ? `${root.__BTR_MAC_VERSION__} (base ${api.version})` : api.version;
     return String(root.__BTR_DIAGNOSTIC_REPORT__.render({
       capturedAt: Date.now(), timeOrigin: performance.timeOrigin, now: performance.now(),
-      btr: { version: api.version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
+      btr: { version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
       env: read("env", () => ({ userAgent: navigator.userAgent, language: navigator.language, viewport: `${root.innerWidth}x${root.innerHeight}`, page: `${location.origin}${location.pathname}` })),
       settings: api.getSettings(), site: null,
       video: read("video", () => JSON.parse(root.__biliThreadRipperDebug.report())),

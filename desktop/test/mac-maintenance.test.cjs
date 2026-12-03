@@ -445,3 +445,259 @@ test("player-settings.js falls back to main-process copy postMessage when naviga
   assert.equal(posted.some(m => m.type === "copy" && m.text === "report-text"), true);
   assert.equal(copyInput._parent.children.find(c => c.className === "bui-radio-label").textContent, "已复制");
 });
+
+test("page-hook.js clears stale playinfo on route change and Player_Dispose", () => {
+  const vm = require("node:vm");
+  const takeovers = [];
+  let currentCid = 101, handlers = {};
+  const fakeVideo = { isConnected: true, addEventListener() {}, buffered: { length: 0 } };
+  const playerObj = {
+    getManifest: () => ({ bvid: "BV1xx", cid: currentCid }),
+    mediaElement: () => fakeVideo,
+    on: (ev, fn) => { (handlers[ev] ||= []).push(fn); },
+    getQuality: () => ({ nowQ: 80, newQ: 80, realQ: 80 })
+  };
+  const noopFactory = {
+    createBanList: () => ({ hosts: () => [], reset() {} }),
+    createDownloader: () => ({ applySettings() {} }),
+    autoConcurrency: { newSession() {}, subscribe() {}, status: () => null, threads: () => 8 }
+  };
+  const timers = [];
+  const win = {
+    location: { origin: "https://bilipc.bilibili.com", pathname: "/player.html" },
+    performance: { now: () => 100, timeOrigin: 0 },
+    document: { visibilityState: "visible" },
+    biliPlayer: playerObj,
+    addEventListener() {},
+    postMessage() {},
+    AbortController,
+    setTimeout, clearTimeout,
+    setInterval: fn => { timers.push(fn); return timers.length; },
+    clearInterval() {},
+    __BTR_DESKTOP__: {
+      version: "2026.11.15.1-d1", adapterRevision: 1,
+      getSettings: () => ({ enabled: true, mode: "mainland", concurrency: 8, autoConcurrency: true, customHosts: [] }),
+      onSettings(fn) { fn({ enabled: true, mode: "mainland", concurrency: 8, autoConcurrency: true, customHosts: [] }); return () => {}; }
+    },
+    __BILI_CDN_RESOLVER_FACTORY__: noopFactory,
+    __BILI_IDM_DOWNLOADER_FACTORY__: noopFactory,
+    __BILI_NATIVE_RANGE_PLAYER_FACTORY__: {
+      supports: () => true,
+      createNativePlayer(opts) {
+        takeovers.push({ cid: currentCid, playinfo: opts.playinfo });
+        return { video: fakeVideo, transportActive: true, applySettings() {}, updatePlayinfo() {}, destroy() {} };
+      }
+    }
+  };
+  const ctx = vm.createContext(win);
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/page-hook.js"), "utf8"), ctx);
+  const scan = timers[0];
+  scan();
+  const playinfo1 = { dash: { video: [{ id: 80, baseUrl: "https://a.bilivideo.com/101.m4s" }] } };
+  for (const fn of handlers.Player_PlayUrl_Done || []) fn({ detail: playinfo1 });
+  assert.equal(takeovers.length, 1);
+  assert.equal(takeovers[0].playinfo, playinfo1);
+
+  // Switch to cid 202 before new playinfo arrives: must NOT take over with playinfo1.
+  currentCid = 202;
+  scan();
+  assert.equal(takeovers.length, 1);
+  const playinfo2 = { dash: { video: [{ id: 80, baseUrl: "https://a.bilivideo.com/202.m4s" }] } };
+  for (const fn of handlers.Player_PlayUrl_Done || []) fn({ detail: playinfo2 });
+  assert.equal(takeovers.length, 2);
+  assert.equal(takeovers[1].playinfo, playinfo2);
+
+  // Dispose must also clear playinfo so re-entering without new playinfo does not reuse playinfo2.
+  for (const fn of handlers.Player_Dispose || []) fn();
+  scan();
+  assert.equal(takeovers.length, 2);
+});
+
+test("install-mac.sh detects running client literally even with parentheses in path, and recovers from broken backup", { skip: process.platform !== "darwin" }, () => {
+  const os = require("node:os"), { execFileSync } = require("node:child_process");
+  const repo = path.resolve(__dirname, "../.."), dir = fs.mkdtempSync(path.join(os.tmpdir(), "btr-edge-"));
+  const app = path.join(dir, "Applications/哔哩哔哩 (1.20).app"), data = path.join(dir, "data"), backup = path.join(data, "backup/哔哩哔哩 (1.20).app");
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(path.join(app, "Contents/Resources"), { recursive: true });
+  fs.mkdirSync(path.join(app, "Contents/MacOS"), { recursive: true });
+  fs.writeFileSync(path.join(app, "Contents/Info.plist"), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.bilibili.bilibiliPC</string><key>CFBundleExecutable</key><string>bilibili</string><key>CFBundleShortVersionString</key><string>1.20.0</string></dict></plist>\n');
+  fs.writeFileSync(path.join(app, "Contents/Resources/app.asar"), officialAsar("1.20.0"));
+  fs.copyFileSync("/usr/bin/true", path.join(app, "Contents/MacOS/bilibili"));
+  fs.mkdirSync(backup, { recursive: true }); // broken empty backup directory without Info.plist
+  fs.writeFileSync(path.join(data, ".btr-mac-data"), "");
+
+  // Fake ps reporting the running app path with parentheses.
+  fs.writeFileSync(path.join(bin, "ps"), `#!/bin/bash\nprintf '%s/Contents/MacOS/bilibili\\n' ${JSON.stringify(app)}\n`, { mode: 0o755 });
+  const envRunning = { ...process.env, PATH: `${bin}:${process.env.PATH}`, BTR_APP: app, BTR_DATA: data, BTR_CLIENT_RESOURCE: path.join(dir, "resource") };
+  assert.throws(() => execFileSync("/bin/bash", [path.join(repo, "install-mac.sh"), "install", "--pulled"], { env: envRunning, stdio: "pipe", encoding: "utf8" }),
+    error => /请先完全退出哔哩哔哩客户端/.test(error.stderr));
+
+  // Without fake ps, broken backup is replaced cleanly when client has no BTR.
+  const envClean = { ...process.env, BTR_APP: app, BTR_DATA: data, BTR_CLIENT_RESOURCE: path.join(dir, "resource") };
+  const output = execFileSync("/bin/bash", [path.join(repo, "install-mac.sh"), "install", "--pulled"], { env: envClean, encoding: "utf8" });
+  assert.match(output, /发现残缺的旧备份，将重新备份/);
+  assert.equal(JSON.parse(execFileSync("python3", ["-I", path.join(repo, "btr_mac.py"), "status", path.join(app, "Contents/Resources/app.asar")], { encoding: "utf8" })).installed.platform, "darwin");
+  fs.rmSync(dir, { recursive: true });
+});
+
+test("bootstrap.cjs injects live.js only into live.bilibili.com frames when enabled and prevents async race on disable", async () => {
+  const os = require("node:os"), Module = require("node:module");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "btr-boot-"));
+  const bootPath = path.join(dir, "bootstrap.cjs"), maintPath = path.join(dir, "maintain.cjs");
+  fs.copyFileSync(path.join(__dirname, "../../payload/bootstrap.cjs"), bootPath);
+  fs.writeFileSync(maintPath, '"use strict"; module.exports = { register() {}, trusted: e => Boolean(e?.trusted) };');
+  fs.writeFileSync(path.join(dir, "live.js"), "/*LIVE*/");
+  fs.writeFileSync(path.join(dir, "installed.json"), JSON.stringify({ macVersion: "2026.12.3.1" }));
+
+  const ipcHandlers = {}, appListeners = {}, wcListeners = {};
+  let resolveFirstExec = null;
+  const liveExecuted = [], otherExecuted = [];
+  const liveFrame = {
+    url: "https://live.bilibili.com/blanc/123",
+    isDestroyed: () => false,
+    on(ev, fn) { (this._ev ||= {})[ev] = fn; },
+    executeJavaScript(code) {
+      liveExecuted.push(code);
+      if (liveExecuted.length === 1) return new Promise(r => { resolveFirstExec = r; });
+      return Promise.resolve();
+    }
+  };
+  const otherFrame = {
+    url: "https://www.bilibili.com/video/BV1xx",
+    isDestroyed: () => false,
+    on() {},
+    executeJavaScript(code) { otherExecuted.push(code); return Promise.resolve(); }
+  };
+  const fakeContents = {
+    mainFrame: { framesInSubtree: [otherFrame, liveFrame] },
+    on(ev, fn) { (wcListeners[ev] ||= []).push(fn); }
+  };
+  const fakeElectron = {
+    app: { on(ev, fn) { (appListeners[ev] ||= []).push(fn); }, whenReady: () => Promise.resolve() },
+    session: { defaultSession: { getPreloads: () => [], setPreloads() {} } },
+    ipcMain: { handle(name, fn) { ipcHandlers[name] = fn; } },
+    webContents: { getAllWebContents: () => [fakeContents] },
+    webFrameMain: { fromId: () => liveFrame }
+  };
+
+  const origLoad = Module._load;
+  delete global.__btrMacBootstrap;
+  delete require.cache[require.resolve(bootPath)];
+  Module._load = function (request, parent, isMain) {
+    if (request === "electron") return fakeElectron;
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    require(bootPath);
+    // Second require is a no-op (guard).
+    require(bootPath);
+    assert.equal(appListeners["session-created"].length, 1);
+
+    // Untrusted / invalid IPC calls throw.
+    assert.throws(() => ipcHandlers["btr-desktop:live-config"]({ trusted: false }, true), /Untrusted/);
+    assert.throws(() => ipcHandlers["btr-desktop:live-config"]({ trusted: true }, "yes"), /Untrusted/);
+
+    // Enable live acceleration: starts injecting live.js with macVersion prefix into liveFrame only.
+    ipcHandlers["btr-desktop:live-config"]({ trusted: true }, true);
+    assert.equal(otherExecuted.length, 0);
+    assert.equal(liveExecuted.length, 1);
+    assert.match(liveExecuted[0], /^globalThis\.__BTR_MAC_VERSION__="2026\.12\.3\.1";\n\/\*LIVE\*\/$/);
+
+    // Disable before first executeJavaScript resolves: must send false and must NOT send true afterward.
+    ipcHandlers["btr-desktop:live-config"]({ trusted: true }, false);
+    assert.equal(liveExecuted[1], "globalThis.__BTR_LIVE_ALLOW__?.(false)");
+    resolveFirstExec();
+    await new Promise(r => setImmediate(r));
+    assert.equal(liveExecuted.length, 2);
+  } finally {
+    Module._load = origLoad;
+    delete global.__btrMacBootstrap;
+    delete require.cache[require.resolve(bootPath)];
+    delete require.cache[require.resolve(maintPath)];
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test("diagnostics include __BTR_MAC_VERSION__ alongside base version in player-settings and live-ui", async () => {
+  const vm = require("node:vm");
+  let capturedVod = null, capturedLive = null;
+  class El {
+    constructor(t) { this.tagName = t; this.children = []; this.dataset = {}; this.style = {}; this.listeners = {}; this.classList = { toggle() {}, add() {}, remove() {} }; }
+    get firstChild() { return this.children[0] || null; }
+    get nextSibling() { return null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get parentElement() { return this._p || null; }
+    get isConnected() { return true; }
+    setAttribute() {} removeAttribute() {}
+    addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
+    append(...kids) { for (const k of kids) { if (typeof k === "object") { k._p = this; this.children.push(k); } } }
+    prepend(...kids) { for (const k of kids.reverse()) { if (typeof k === "object") { k._p = this; this.children.unshift(k); } } }
+    insertBefore(n) { n._p = this; this.children.unshift(n); }
+    replaceChildren(...kids) { this.children = []; this.append(...kids); }
+    remove() {}
+    closest(s) { return s === ".bui-radio-item" ? this._p || null : null; }
+    cloneNode() { const c = new El(this.tagName); c.className = this.className; for (const k of this.children) { const ck = k.cloneNode(); ck._p = c; c.children.push(ck); } return c; }
+    querySelector(s) {
+      if (s === ".bui-radio-group .bui-radio-item") return this.querySelector(".bui-radio-group")?.querySelector(".bui-radio-item") || null;
+      if (s === ".bui-radio-text" || s === ".bui-radio-label") return this.children.find(c => c.className === "bui-radio-label") || null;
+      if (s === "[class*=title]") return this.children.find(c => c.className === "title") || null;
+      const cls = s.startsWith(".") ? s.slice(1) : "";
+      const q = [...this.children];
+      while (q.length) { const n = q.shift(); if (cls ? n.className === cls : n.tagName === s) return n; q.push(...(n.children || [])); }
+      return null;
+    }
+    querySelectorAll(s) {
+      if (s === "[data-btr-setting]") { const out = []; const w = n => { if (n.dataset?.btrSetting) out.push(n); for (const c of n.children || []) w(c); }; w(this); return out; }
+      return [];
+    }
+  }
+  const titleEl = new El("div"); titleEl.className = "title";
+  const groupEl = new El("div"); groupEl.className = "bui-radio-group";
+  const itemEl = new El("label"); itemEl.className = "bui-radio-item";
+  const capEl = new El("span"); capEl.className = "bui-radio-label";
+  itemEl.append(new El("input"), capEl); groupEl.append(itemEl);
+  const tpl = new El("div"); tpl.append(titleEl, groupEl);
+  const target = new El("div");
+  target.querySelector = s => s === ":scope > .bpx-player-ctrl-setting-aspect" ? tpl : El.prototype.querySelector.call(target, s);
+
+  const vodCtx = vm.createContext({
+    __BTR_MAC_VERSION__: "2026.12.3.1",
+    location: { origin: "https://bilipc.bilibili.com", pathname: "/player.html" },
+    document: { documentElement: new El("html"), head: new El("head"), createElement: t => new El(t), querySelector: s => s === ".bpx-player-ctrl-setting-menu-right" ? target : null },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    performance: { timeOrigin: 0, now: () => 0 }, innerWidth: 800, innerHeight: 600,
+    MutationObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: fn => fn(),
+    setTimeout, clearTimeout, HTMLInputElement: El, addEventListener() {}, removeEventListener() {}, postMessage() {},
+    __BTR_DESKTOP__: { version: "2026.11.15.1-d1", getSettings: () => ({ enabled: true, mode: "mainland", concurrency: 8, autoConcurrency: true }), onSettings: () => () => {} },
+    __BTR_DIAGNOSTIC_REPORT__: { render: d => { capturedVod = d; return "ok"; } },
+    __biliThreadRipperDebug: { report: () => "{}", getStats: () => ({}) }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/player-settings.js"), "utf8"), vodCtx);
+  const copyVod = target.children[0].querySelectorAll("[data-btr-setting]").find(i => i.dataset.btrSetting === "diagnostics" && i.value === "copy");
+  copyVod.checked = true;
+  for (const fn of target.children[0].listeners.change || []) fn({ target: copyVod });
+  await new Promise(r => setImmediate(r));
+  assert.equal(capturedVod?.btr?.version, "2026.12.3.1 (base 2026.11.15.1-d1)");
+
+  const created = [];
+  const liveCtx = vm.createContext({
+    __BTR_MAC_VERSION__: "2026.12.3.1", __BTR_TEST_ALLOW_LIVE__: true,
+    location: { origin: "https://live.bilibili.com", hostname: "live.bilibili.com", pathname: "/123" },
+    document: { documentElement: new El("html"), head: new El("head"), createElement: t => { const e = new El(t); created.push(e); return e; }, querySelector: () => null },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    localStorage: { getItem: () => null, setItem() {} },
+    performance: { timeOrigin: 0, now: () => 0 }, innerWidth: 800, innerHeight: 600,
+    MutationObserver: class { observe() {} disconnect() {} },
+    setInterval: () => 1, clearInterval() {}, setTimeout, clearTimeout, addEventListener() {}, postMessage() {},
+    __BTR_DIAGNOSTIC_REPORT__: { render: d => { capturedLive = d; return "ok"; } },
+    __biliThreadRipperLiveDebug: { getStats: () => ({ version: "2026.11.15.1-d1" }) }
+  });
+  liveCtx.globalThis = liveCtx;
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/live-ui.js"), "utf8"), liveCtx);
+  const copyBtn = created.find(e => e.className === "btr-live-copy");
+  for (const fn of copyBtn.listeners.click || []) fn({ stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  assert.equal(capturedLive?.btr?.version, "2026.12.3.1 (base 2026.11.15.1-d1)");
+});

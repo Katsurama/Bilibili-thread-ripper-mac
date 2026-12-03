@@ -148,8 +148,9 @@ const server = http.createServer((req, res) => { res.setHeader("Content-Type", r
       window.__closePlayer?.();
       const [bvid, cid] = key.split(":");
       const video = document.createElement("video"); document.body.append(video);
-      const dash = { getVideoElement: () => video, on() {}, off() {}, getQualityFor: () => 0 };
-      const wrapper = { getCorePlayer: () => dash, fire() {}, getQualityChangedData: () => ({}) };
+      window.__peerLog = [];
+      const dash = { getVideoElement: () => video, on() {}, off() {}, getQualityFor: () => 0, setUseNC(v) { window.__peerLog.push(["nc", v]); }, setUseP2P(v) { window.__peerLog.push(["p2p", v]); } };
+      const wrapper = { getCorePlayer: () => dash, fire() {}, getQualityChangedData: () => ({}), components: { ncDisableStrategy: { isUseNC: true, isUseP2P: false } } };
       const listeners = {}; let core = withCore;
       const player = window.biliPlayer = { getManifest: () => ({ bvid, cid: Number(cid) }), mediaElement: () => video, on: (name, fn) => { listeners[name] = fn; }, __core: () => (core ? wrapper : null), getQuality: () => ({ nowQ: 80, newQ: 80, realQ: 80 }) };
       const url = name => `https://upos-sz-mirrorali.bilivideo.com/upgcxcode/${name}.m4s`;
@@ -272,6 +273,20 @@ const server = http.createServer((req, res) => { res.setHeader("Content-Type", r
     await page.locator('#btr-desktop-player-settings label:has([name="btr-desktop-player-diagnostics"][value="stats"])').click();
     assert.equal(await page.locator("#__bilibili_thread_ripper_stats__").count(), 0);
     await page.evaluate(() => document.getElementById("btr-stats-test-box")?.remove());
+    // Backward seek / repeat range hits the per-video byte cache with 0 network requests, and NC/P2P were disabled.
+    const peerLog = await page.evaluate(() => window.__peerLog);
+    assert.ok(peerLog.some(([kind, val]) => kind === "nc" && val === false));
+    assert.ok(peerLog.some(([kind, val]) => kind === "p2p" && val === false));
+    const requestsBeforeCacheHit = requestCount;
+    const cachedRepeat = await page.evaluate(async () => {
+      const response = await fetch("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a.m4s", { headers: { Range: "bytes=0-1048575" } });
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const player = JSON.parse(__biliThreadRipperDebug.report()).player;
+      return { ok: bytes.every((n, i) => n === i % 251), length: bytes.length, memoryRanges: player.memoryRanges, peerLoading: player.peerLoading };
+    });
+    assert.deepEqual(cachedRepeat, { ok: true, length: 1048576, memoryRanges: 1, peerLoading: "off, Bilibili had NC true P2P false" });
+    assert.equal(requestCount, requestsBeforeCacheHit, "cached backward-seek repeat sends 0 network requests");
+    console.log("PASS range cache answers backward-seek repeat in-memory with 0 network requests, and NC/P2P are disabled");
     // Another video cancels what the old one was still downloading, without a stale delivery.
     const abort = await page.evaluate(async () => {
       const promise = fetch("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/slow.m4s", { headers: { Range: "bytes=0-1048575" } }).then(() => "stale", e => e.name);

@@ -28,7 +28,12 @@ const fs = require("fs");
 let liveCode, liveAllowed = false;
 function liveBundle() {
   if (liveCode === undefined) {
-    try { liveCode = fs.readFileSync(path.join(__dirname, "live.js"), "utf8"); }
+    try {
+      const bundle = fs.readFileSync(path.join(__dirname, "live.js"), "utf8");
+      let version = null;
+      try { version = JSON.parse(fs.readFileSync(path.join(__dirname, "installed.json"), "utf8"))?.macVersion || null; } catch (_) {}
+      liveCode = (typeof version === "string" && version ? `globalThis.__BTR_MAC_VERSION__=${JSON.stringify(version)};\n` : "") + bundle;
+    }
     catch (_) { liveCode = null; }
   }
   return liveCode;
@@ -36,7 +41,7 @@ function liveBundle() {
 const isLiveFrame = frame => { try { return !!frame && !frame.isDestroyed?.() && new URL(frame.url).origin === "https://live.bilibili.com"; } catch (_) { return false; } };
 function injectLive(frame) {
   const code = liveAllowed && isLiveFrame(frame) && liveBundle();
-  if (code) frame.executeJavaScript(code).then(() => frame.executeJavaScript("globalThis.__BTR_LIVE_ALLOW__?.(true)")).catch(() => {});
+  if (code) frame.executeJavaScript(code).then(() => liveAllowed && frame.executeJavaScript("globalThis.__BTR_LIVE_ALLOW__?.(true)")).catch(() => {});
 }
 function liveFrames() {
   const { webContents } = require("electron");

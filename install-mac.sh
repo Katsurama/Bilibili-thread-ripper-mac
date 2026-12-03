@@ -72,7 +72,7 @@ if [ -n "$FROM_APP" ]; then
     [ -n "${BTR_DATA:-}" ] && printf 'export BTR_DATA=%q\n' "$BTR_DATA"
     printf 'echo "等待哔哩哔哩客户端退出…"\n'
     printf 'for _ in $(seq 1 120); do kill -0 %q 2>/dev/null || break; sleep 0.5; done\n' "$FROM_APP"
-    printf 'for _ in $(seq 1 40); do pgrep -f %q >/dev/null 2>&1 || break; sleep 0.5; done\n' "$APP/Contents/"
+    printf 'for _ in $(seq 1 40); do BTR_MATCH=%q awk '\''index($0, ENVIRON["BTR_MATCH"]) { found=1; exit } END { exit !found }'\'' <(ps -axo command=) || break; sleep 0.5; done\n' "$APP/Contents/"
     printf 'printf "\\n===== %%s %%s（终端）=====\\n" "$(date "+%%F %%T")" %q >> %q\n' "$ACTION" "$LOG"
     printf '/bin/bash %q %q 2>&1 | tee -a %q\n' "$HERE/install-mac.sh" "$ACTION" "$LOG"
     printf 'if [ "${PIPESTATUS[0]}" -eq 0 ]; then %s open %q; exit 0; fi\n' "$CLEAN_LOCALE" "$APP"
@@ -90,7 +90,9 @@ check_app() {
   case "$APP" in /*.app) ;; *) die "客户端路径不对：${APP}" ;; esac
   [ "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$PLIST" 2>/dev/null)" = "com.bilibili.bilibiliPC" ] \
     || die "${APP} 不是哔哩哔哩客户端，没有做任何修改"
-  if pgrep -f "$APP/Contents/MacOS/" >/dev/null 2>&1; then die "请先完全退出哔哩哔哩客户端（⌘Q）再运行"; fi
+  if BTR_MATCH="$APP/Contents/MacOS/" awk 'index($0, ENVIRON["BTR_MATCH"]) { found=1; exit } END { exit !found }' <(ps -axo command=); then
+    die "请先完全退出哔哩哔哩客户端（⌘Q）再运行"
+  fi
 }
 
 # BTR 的数据目录里会删除 src、backup 等子目录，所以只接受默认位置，或者带着 BTR 标记文件的目录。
@@ -171,9 +173,12 @@ make_backup() {
   case "$state" in yes|no) ;; *) die "读不出当前客户端的状态（需要 python3），没有做任何修改" ;; esac
   if [ -d "$BACKUP" ]; then
     local backup_version app_version
-    backup_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$BACKUP/Contents/Info.plist")
-    app_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$PLIST")
-    if [ "$backup_version" = "$app_version" ]; then
+    backup_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$BACKUP/Contents/Info.plist" 2>/dev/null) || backup_version=""
+    app_version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$PLIST" 2>/dev/null) || app_version=""
+    if [ -z "$backup_version" ]; then
+      [ "$state" = "no" ] || die "现有备份不完整且当前客户端已含 BTR，请重新安装官方客户端后再运行。"
+      say "发现残缺的旧备份，将重新备份"
+    elif [ "$backup_version" = "$app_version" ]; then
       full_backup || return 0
       # 旧的整包备份换成小备份。客户端装着 BTR 时，里面的框架也被旧版本重新签过名，先用整包备份把客户端换回官方原版。
       if [ "$state" = "yes" ]; then

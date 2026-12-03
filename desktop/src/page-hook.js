@@ -318,7 +318,7 @@
     next.on("Player_Dispose", () => {
       if (player !== next) return;
       stop("player closed"); watch(null);
-      player = null; route = ""; refusedRoute = "";
+      player = null; route = ""; playinfo = null; refusedRoute = "";
       stats.playerState = "waiting"; stats.lastError = "";
     });
   }
@@ -338,7 +338,7 @@
     const key = Number(info?.cid) > 0 ? `${info.bvid || info.aid || ""}:${info.cid}` : "";
     if (next !== player || key !== route) {
       stop("video changed");
-      player = next; route = key; refusedRoute = "";
+      player = next; route = key; playinfo = null; refusedRoute = "";
       cdnBans.reset(); bans = [];
       stats.quality = ""; stats.bufferedAhead = 0; stats.cdnHosts = []; stats.discoveredCdns = stats.healthyCdns = stats.blockedCdns = 0;
       stats.playerState = "waiting"; stats.lastError = "";

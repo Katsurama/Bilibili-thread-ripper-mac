@@ -112,6 +112,6 @@ if (location.pathname === "/index.html") new MutationObserver(() => {
 
 const code = __BTR_BUNDLE__;
 let injected = false;
-function inject() { if (injected || !document.documentElement) return; injected = true; observer.disconnect(); const script = document.createElement("script"); script.textContent = code; (document.head || document.documentElement).appendChild(script); script.remove(); }
+function inject() { if (injected || !document.documentElement) return; injected = true; observer.disconnect(); const script = document.createElement("script"); script.textContent = (macInfo.macVersion ? `globalThis.__BTR_MAC_VERSION__=${JSON.stringify(macInfo.macVersion)};\n` : "") + code; (document.head || document.documentElement).appendChild(script); script.remove(); }
 const observer = new MutationObserver(inject); observer.observe(document, { childList: true, subtree: true }); inject();
 })();

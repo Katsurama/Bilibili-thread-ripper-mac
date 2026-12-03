@@ -64,9 +64,11 @@
   copy.setAttribute("role", "button"); copy.tabIndex = 0;
   function diagnostics() {
     const live = root.__biliThreadRipperLiveDebug, perf = root.performance;
+    const baseVersion = live.getStats().version;
+    const version = root.__BTR_MAC_VERSION__ ? `${root.__BTR_MAC_VERSION__} (base ${baseVersion})` : baseVersion;
     return String(root.__BTR_DIAGNOSTIC_REPORT__.render({
       capturedAt: Date.now(), timeOrigin: perf.timeOrigin, now: perf.now(),
-      btr: { version: live.getStats().version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
+      btr: { version, channel: "stable", otherBuild: "", scriptManager: "", host: "desktop" },
       env: { userAgent: root.navigator.userAgent, language: root.navigator.language, viewport: `${root.innerWidth}x${root.innerHeight}`, page: `${root.location.origin}${root.location.pathname}` },
       settings: { enabled: true, liveEnabled: allowed && enabled }, site: null, video: null, stats: null, autoThreads: null, media: [],
       live: [{ frame: "top", timeOriginDelta: 0, stats: live.getStats(), context: live.getContext?.() ?? null, events: live.getEvents?.() ?? [] }], readErrors: []
