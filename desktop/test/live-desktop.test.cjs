@@ -10,7 +10,7 @@ const BOOTSTRAP = fs.readFileSync(path.join(__dirname, "../../payload/bootstrap.
 // A small stand-in for the live player page: the quality menu, localStorage and postMessage.
 function livePage({ saved, href = "https://live.bilibili.com/blanc/1?liteVersion=true" } = {}) {
   const listeners = { message: [], storage: [] }, store = new Map(saved === undefined ? [] : [["BTR_Desktop.live.v1", saved]]);
-  const posted = [], copied = [];
+  const posted = [], copied = [], watch = { observing: 0, timers: 0 };
   const nodes = [];
   class Node {
     constructor(tag) { this.tagName = tag; this.children = []; this.parent = null; this.attrs = {}; this.classList = { set: new Set(), toggle: (c, on) => on ? this.classList.set.add(c) : this.classList.set.delete(c), contains: c => this.classList.set.has(c) }; this.style = {}; this.hidden = false; this.textContent = ""; this.listeners = {}; nodes.push(this); }
@@ -33,8 +33,8 @@ function livePage({ saved, href = "https://live.bilibili.com/blanc/1?liteVersion
   const panel = new Node("div"), label = new Node("div");
   doc.documentElement.append(panel, label);
   const window = {
-    location: new URL(href), document: doc, URL, console, Promise, setTimeout, clearTimeout, setInterval: () => 0,
-    MutationObserver: class { observe() {} },
+    location: new URL(href), document: doc, URL, console, Promise, setTimeout, clearTimeout, setInterval: () => (watch.timers += 1, 7), clearInterval: id => { if (id === 7) watch.timers -= 1; },
+    MutationObserver: class { observe() { watch.observing += 1; } disconnect() { watch.observing -= 1; } },
     localStorage: { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) },
     addEventListener: (type, fn) => (listeners[type] ||= []).push(fn),
     postMessage(data) { posted.push(data); for (const fn of listeners.message || []) fn({ source: window, data }); },
@@ -46,7 +46,7 @@ function livePage({ saved, href = "https://live.bilibili.com/blanc/1?liteVersion
   const settings = () => posted.filter(m => m?.type === "settings").map(m => m.payload.liveEnabled);
   const row = nodes.find(n => n.classList.contains("btr-live-row"));
   const tag = nodes.find(n => n.classList.contains("btr-live-tag"));
-  return { window, store, settings, row, tag, panel, label, copied, copy: nodes.find(n => n.classList.contains("btr-live-copy")), fireStorage: () => (listeners.storage || []).forEach(fn => fn({ key: "BTR_Desktop.live.v1" })) };
+  return { window, store, settings, row, tag, panel, label, copied, watch, copy: nodes.find(n => n.classList.contains("btr-live-copy")), fireStorage: () => (listeners.storage || []).forEach(fn => fn({ key: "BTR_Desktop.live.v1" })), firePagehide: () => (listeners.pagehide || []).forEach(fn => fn()) };
 }
 
 test("switched on in the settings, live acceleration starts on; the switch in the quality menu turns it off and is remembered", () => {
@@ -80,6 +80,27 @@ test("switched off in the settings, an open room stops and loses its switch; swi
   page.window.__BTR_LIVE_ALLOW__(true);
   assert.deepEqual(page.settings(), [true, false, true]);
   assert.equal(page.panel.children[0], page.row);
+});
+
+test("switched off in the settings, the room stops watching the page; switched on, it watches again", () => {
+  const page = livePage();
+  assert.deepEqual(page.watch, { observing: 1, timers: 1 });
+  page.window.__BTR_LIVE_ALLOW__(false);
+  page.window.__BTR_LIVE_ALLOW__(false);
+  assert.deepEqual(page.watch, { observing: 0, timers: 0 }, "no observer or timer left running while off");
+  page.window.__BTR_LIVE_ALLOW__(true);
+  assert.deepEqual(page.watch, { observing: 1, timers: 1 });
+  page.firePagehide();
+  page.window.__BTR_LIVE_ALLOW__(true);
+  assert.deepEqual(page.watch, { observing: 0, timers: 0 }, "a page that has gone is not watched again");
+});
+
+test("Space or Enter on the live switch toggles it without reaching the player's shortcuts", () => {
+  const page = livePage();
+  let stopped = 0;
+  for (const fn of page.row.listeners.keydown || []) fn({ key: " ", preventDefault() {}, stopPropagation() { stopped += 1; } });
+  assert.equal(stopped, 1);
+  assert.deepEqual(page.settings(), [true, false]);
 });
 
 test("the live bundle leaves pages outside live.bilibili.com alone", () => {

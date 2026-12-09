@@ -276,7 +276,8 @@
     }
     transport = next; transportVideo = video; transportRoute = key;
     remember("took over", `${key} (compat)`);
-    notices?.attach(video, key, session, () => session === lifecycle && transport === next && !["error", "native-fallback", "disabled"].includes(stats.playerState));
+    // Not "error": the transport marks it before the notices hear the video's error event, which would drop it.
+    notices?.attach(video, key, session, () => session === lifecycle && transport === next && !["native-fallback", "disabled"].includes(stats.playerState));
   }
 
   // The addresses as the client gives them: a video's playurl answer, or an episode's

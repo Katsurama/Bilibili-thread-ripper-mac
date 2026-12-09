@@ -127,20 +127,24 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       get(key, start, end) {
         const file = files.get(key);
         if (!file || !(end >= start) || end >= file.total) return null;
-        const output = new Uint8Array(end - start + 1), used = [];
+        // macOS port: find the pieces first, so a miss allocates nothing.
+        const used = [];
         let at = start;
         for (const piece of file.pieces) {
           if (piece.end < at) continue;
           if (piece.start > at) return null;
           const to = Math.min(piece.end, end);
-          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
-          used.push(piece);
+          used.push([piece, at, to]);
           at = to + 1;
           if (at > end) break;
         }
         if (at <= end) return null;
+        const output = new Uint8Array(end - start + 1);
         clock += 1;
-        for (const piece of used) piece.used = clock;
+        for (const [piece, from, to] of used) {
+          output.set(piece.bytes.subarray(from - piece.start, to - piece.start + 1), from - start);
+          piece.used = clock;
+        }
         return { bytes: output, total: file.total };
       },
       put(key, start, bytes, total) {
@@ -244,6 +248,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       // 音频加速: switched off, only the video is sped up. The full takeover then fetches the
       // audio as one piece over one connection; the compatibility mode leaves it to Bilibili.
       audioAcceleration: source.audioAcceleration !== false,
+      smoothQualitySwitch: source.smoothQualitySwitch !== false,
       // 自动清晰度的最高档: the best quality 自动 may choose in the full takeover; 0 for no limit.
       autoQualityMax: [32, 64, 80, 116, 120].includes(Number(source.autoQualityMax)) ? Number(source.autoQualityMax) : 0
     };
@@ -1060,7 +1065,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
 
   // bridge.js DEFAULTS, the stored settings before anything is changed: Settings marks every
   // value that differs with *. dev/diagnostic-report-test.js checks that the two stay equal.
-  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
+  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
 
   // English names of Bilibili's quality ids; the player's own labels are Chinese (1080P 60帧).
   const QUALITY_LABELS = Object.freeze({ 127: "8K", 126: "Dolby Vision", 125: "HDR", 120: "4K", 116: "1080P60", 112: "1080P+", 80: "1080P", 74: "720P60", 64: "720P", 32: "480P", 16: "360P", 6: "240P" });
@@ -1587,7 +1592,9 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   function settingsSection(c) {
     const s = c.settings;
     // A value the snapshot does not have is unknown, not changed.
-    const same = (key) => s[key] === undefined || JSON.stringify(s[key]) === JSON.stringify(DEFAULTS[key]);
+    // macOS port: the desktop build only has the compatibility mode, so that is its default.
+    const fallback = (key) => key === "takeover" && c.btr?.host === "desktop" ? "compat" : DEFAULTS[key];
+    const same = (key) => s[key] === undefined || JSON.stringify(s[key]) === JSON.stringify(fallback(key));
     const mark = (value, ...keys) => `${value}${s && !keys.every(same) ? " *" : ""}`;
     const flag = (key) => s ? mark(yesNo(bool(s[key])), key) : "n/a";
     const hosts = s && (Array.isArray(s.customHosts) ? s.customHosts.map(hostName).filter(Boolean) : []);
@@ -1600,6 +1607,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
       ["buffer ahead", s ? mark(num(s.bufferAheadSeconds) === null ? "n/a" : `${count(s.bufferAheadSeconds)} s`, "bufferAheadSeconds") : "n/a"],
       ["secondary buffer", flag("secondaryBuffer")],
       ["audio acceleration", flag("audioAcceleration")],
+      ["smooth switching", flag("smoothQualitySwitch")],
       ["auto quality limit", !s || num(s.autoQualityMax) === null ? "n/a" : mark(s.autoQualityMax ? QUALITY_LABELS[s.autoQualityMax] || count(s.autoQualityMax) : "none", "autoQualityMax")],
       ["episodes", flag("episodeEnabled")],
       ["live", flag("liveEnabled")],
@@ -1932,7 +1940,6 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   const load = () => { try { return JSON.parse(root.localStorage.getItem(KEY) || "{}").enabled !== false; } catch (_) { return true; } };
   let enabled = load(), allowed = true, stats = null;
   const send = () => root.postMessage({ channel: CHANNEL, type: "settings", payload: { enabled: true, liveEnabled: allowed && enabled } }, root.location.origin);
-  Object.defineProperty(root, "__BTR_LIVE_ALLOW__", { value: value => { allowed = value === true; send(); mount(); render(); } });
   function setEnabled(value) {
     enabled = value;
     try { root.localStorage.setItem(KEY, JSON.stringify({ enabled })); } catch (_) {}
@@ -2007,7 +2014,7 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   copy.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); triggerCopy(); } });
   // The menu belongs to the player; a click here must not also pick a quality or close it.
   row.addEventListener("click", event => { event.stopPropagation(); setEnabled(!enabled); });
-  row.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setEnabled(!enabled); } });
+  row.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); setEnabled(!enabled); } });
 
   const mb = bps => (bps / 1048576).toFixed(2);
   function render() {
@@ -2034,12 +2041,21 @@ Object.defineProperty(globalThis, "__BTR_LIVE_BUNDLE__", { value: "2026.11.15.1-
   // Danmaku changes the page many times a second, so a burst of changes is checked once. Not
   // with requestAnimationFrame: a window behind others gets no frames, and the menu would stay
   // without the switch. The one-second timer checks too, in case a change slipped through.
-  let queued = false;
+  // Both stop while the setting is off: then there is nothing to put back.
+  let queued = false, watching = false, closed = false, pollTimer = 0;
   const observer = new MutationObserver(() => { if (!queued) { queued = true; Promise.resolve().then(() => { queued = false; mount(); }); } });
-  observer.observe(doc.documentElement, { childList: true, subtree: true });
-  const pollTimer = setInterval(() => { mount(); render(); }, 1000);
-  root.addEventListener?.("pagehide", () => { observer.disconnect(); clearInterval(pollTimer); clearTimeout(copyResetTimer); }, { once: true });
-  mount(); render(); send();
+  function watchPage(on) {
+    if (on === watching || (on && (closed || !doc.documentElement))) return;
+    if (on) {
+      observer.observe(doc.documentElement, { childList: true, subtree: true });
+      pollTimer = setInterval(() => { mount(); render(); }, 1000);
+    } else { observer.disconnect(); clearInterval(pollTimer); }
+    watching = on;
+  }
+  root.addEventListener?.("pagehide", () => { closed = true; watchPage(false); clearTimeout(copyResetTimer); }, { once: true });
+  // Defined last, so a call from bootstrap.cjs never meets a binding not yet initialized.
+  Object.defineProperty(root, "__BTR_LIVE_ALLOW__", { value: value => { allowed = value === true; send(); watchPage(allowed); mount(); render(); } });
+  watchPage(true); mount(); render(); send();
 })(globalThis);
 
 

@@ -16,7 +16,6 @@
   const load = () => { try { return JSON.parse(root.localStorage.getItem(KEY) || "{}").enabled !== false; } catch (_) { return true; } };
   let enabled = load(), allowed = true, stats = null;
   const send = () => root.postMessage({ channel: CHANNEL, type: "settings", payload: { enabled: true, liveEnabled: allowed && enabled } }, root.location.origin);
-  Object.defineProperty(root, "__BTR_LIVE_ALLOW__", { value: value => { allowed = value === true; send(); mount(); render(); } });
   function setEnabled(value) {
     enabled = value;
     try { root.localStorage.setItem(KEY, JSON.stringify({ enabled })); } catch (_) {}
@@ -91,7 +90,7 @@
   copy.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); triggerCopy(); } });
   // The menu belongs to the player; a click here must not also pick a quality or close it.
   row.addEventListener("click", event => { event.stopPropagation(); setEnabled(!enabled); });
-  row.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setEnabled(!enabled); } });
+  row.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); setEnabled(!enabled); } });
 
   const mb = bps => (bps / 1048576).toFixed(2);
   function render() {
@@ -118,10 +117,19 @@
   // Danmaku changes the page many times a second, so a burst of changes is checked once. Not
   // with requestAnimationFrame: a window behind others gets no frames, and the menu would stay
   // without the switch. The one-second timer checks too, in case a change slipped through.
-  let queued = false;
+  // Both stop while the setting is off: then there is nothing to put back.
+  let queued = false, watching = false, closed = false, pollTimer = 0;
   const observer = new MutationObserver(() => { if (!queued) { queued = true; Promise.resolve().then(() => { queued = false; mount(); }); } });
-  observer.observe(doc.documentElement, { childList: true, subtree: true });
-  const pollTimer = setInterval(() => { mount(); render(); }, 1000);
-  root.addEventListener?.("pagehide", () => { observer.disconnect(); clearInterval(pollTimer); clearTimeout(copyResetTimer); }, { once: true });
-  mount(); render(); send();
+  function watchPage(on) {
+    if (on === watching || (on && (closed || !doc.documentElement))) return;
+    if (on) {
+      observer.observe(doc.documentElement, { childList: true, subtree: true });
+      pollTimer = setInterval(() => { mount(); render(); }, 1000);
+    } else { observer.disconnect(); clearInterval(pollTimer); }
+    watching = on;
+  }
+  root.addEventListener?.("pagehide", () => { closed = true; watchPage(false); clearTimeout(copyResetTimer); }, { once: true });
+  // Defined last, so a call from bootstrap.cjs never meets a binding not yet initialized.
+  Object.defineProperty(root, "__BTR_LIVE_ALLOW__", { value: value => { allowed = value === true; send(); watchPage(allowed); mount(); render(); } });
+  watchPage(true); mount(); render(); send();
 })(globalThis);

@@ -101,20 +101,24 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
       get(key, start, end) {
         const file = files.get(key);
         if (!file || !(end >= start) || end >= file.total) return null;
-        const output = new Uint8Array(end - start + 1), used = [];
+        // macOS port: find the pieces first, so a miss allocates nothing.
+        const used = [];
         let at = start;
         for (const piece of file.pieces) {
           if (piece.end < at) continue;
           if (piece.start > at) return null;
           const to = Math.min(piece.end, end);
-          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
-          used.push(piece);
+          used.push([piece, at, to]);
           at = to + 1;
           if (at > end) break;
         }
         if (at <= end) return null;
+        const output = new Uint8Array(end - start + 1);
         clock += 1;
-        for (const piece of used) piece.used = clock;
+        for (const [piece, from, to] of used) {
+          output.set(piece.bytes.subarray(from - piece.start, to - piece.start + 1), from - start);
+          piece.used = clock;
+        }
         return { bytes: output, total: file.total };
       },
       put(key, start, bytes, total) {
@@ -218,6 +222,7 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
       // 音频加速: switched off, only the video is sped up. The full takeover then fetches the
       // audio as one piece over one connection; the compatibility mode leaves it to Bilibili.
       audioAcceleration: source.audioAcceleration !== false,
+      smoothQualitySwitch: source.smoothQualitySwitch !== false,
       // 自动清晰度的最高档: the best quality 自动 may choose in the full takeover; 0 for no limit.
       autoQualityMax: [32, 64, 80, 116, 120].includes(Number(source.autoQualityMax)) ? Number(source.autoQualityMax) : 0
     };
@@ -2733,7 +2738,7 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
 
   // bridge.js DEFAULTS, the stored settings before anything is changed: Settings marks every
   // value that differs with *. dev/diagnostic-report-test.js checks that the two stay equal.
-  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
+  const DEFAULTS = Object.freeze({ enabled: true, liveEnabled: false, episodeEnabled: true, blockInternational: false, bufferAheadSeconds: 45, secondaryBuffer: false, audioAcceleration: true, smoothQualitySwitch: true, autoQualityMax: 0, theme: "auto", concurrency: 8, autoConcurrency: true, takeover: "full", mode: "mainland", customHosts: Object.freeze([]), floatingButton: true, floatingButtonLeft: null, floatingButtonTop: null, guideDone: false });
 
   // English names of Bilibili's quality ids; the player's own labels are Chinese (1080P 60帧).
   const QUALITY_LABELS = Object.freeze({ 127: "8K", 126: "Dolby Vision", 125: "HDR", 120: "4K", 116: "1080P60", 112: "1080P+", 80: "1080P", 74: "720P60", 64: "720P", 32: "480P", 16: "360P", 6: "240P" });
@@ -3260,7 +3265,9 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
   function settingsSection(c) {
     const s = c.settings;
     // A value the snapshot does not have is unknown, not changed.
-    const same = (key) => s[key] === undefined || JSON.stringify(s[key]) === JSON.stringify(DEFAULTS[key]);
+    // macOS port: the desktop build only has the compatibility mode, so that is its default.
+    const fallback = (key) => key === "takeover" && c.btr?.host === "desktop" ? "compat" : DEFAULTS[key];
+    const same = (key) => s[key] === undefined || JSON.stringify(s[key]) === JSON.stringify(fallback(key));
     const mark = (value, ...keys) => `${value}${s && !keys.every(same) ? " *" : ""}`;
     const flag = (key) => s ? mark(yesNo(bool(s[key])), key) : "n/a";
     const hosts = s && (Array.isArray(s.customHosts) ? s.customHosts.map(hostName).filter(Boolean) : []);
@@ -3273,6 +3280,7 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
       ["buffer ahead", s ? mark(num(s.bufferAheadSeconds) === null ? "n/a" : `${count(s.bufferAheadSeconds)} s`, "bufferAheadSeconds") : "n/a"],
       ["secondary buffer", flag("secondaryBuffer")],
       ["audio acceleration", flag("audioAcceleration")],
+      ["smooth switching", flag("smoothQualitySwitch")],
       ["auto quality limit", !s || num(s.autoQualityMax) === null ? "n/a" : mark(s.autoQualityMax ? QUALITY_LABELS[s.autoQualityMax] || count(s.autoQualityMax) : "none", "autoQualityMax")],
       ["episodes", flag("episodeEnabled")],
       ["live", flag("liveEnabled")],
@@ -3616,6 +3624,8 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
   const CSS = `
     .layer { width: 100%; height: 100%; container-type: size; }
     .panel { position: absolute; top: 10px; left: 10px; box-sizing: border-box; width: 596px; max-width: calc(100% - 20px); max-height: calc(100% - 80px); overflow: auto; padding-bottom: 15px; border-radius: 4px; background: rgba(33, 33, 33, .9); color: #fff; font: 12px/18px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; text-align: left; pointer-events: auto; user-select: none; -webkit-user-select: none; scrollbar-width: thin; }
+    /* macOS port: scrollbar-width needs Chrome 121; the client has 108. */
+    .panel::-webkit-scrollbar { width: 6px; height: 6px; } .panel::-webkit-scrollbar-thumb { border-radius: 3px; background: rgba(255, 255, 255, .3); } .panel::-webkit-scrollbar-corner { background: transparent; }
     /* No room for it in the mini player. */
     @container (max-width: 480px) or (max-height: 260px) { .panel { display: none; } }
     h2 { margin: 0; border-bottom: 1px solid rgba(255, 255, 255, .1); font-size: 16px; font-weight: 400; line-height: 40px; text-align: center; }
@@ -3730,6 +3740,8 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
     // Another video (and the first look): its minute and its nodes start anew.
     if (data.route !== route) {
       route = data.route;
+      // macOS port: the counters are not reset per video, so the first look only notes them.
+      seen = null;
       speeds = [];
       buffers = [];
       recent = [];
@@ -4169,7 +4181,8 @@ globalThis.__BTR_DESKTOP_RELEASE__={"version":"2026.11.15.1-d1","adapterRevision
     }
     transport = next; transportVideo = video; transportRoute = key;
     remember("took over", `${key} (compat)`);
-    notices?.attach(video, key, session, () => session === lifecycle && transport === next && !["error", "native-fallback", "disabled"].includes(stats.playerState));
+    // Not "error": the transport marks it before the notices hear the video's error event, which would drop it.
+    notices?.attach(video, key, session, () => session === lifecycle && transport === next && !["native-fallback", "disabled"].includes(stats.playerState));
   }
 
   // The addresses as the client gives them: a video's playurl answer, or an episode's

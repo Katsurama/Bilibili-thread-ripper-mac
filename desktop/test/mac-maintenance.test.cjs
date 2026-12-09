@@ -446,10 +446,10 @@ test("player-settings.js falls back to main-process copy postMessage when naviga
   assert.equal(copyInput._parent.children.find(c => c.className === "bui-radio-label").textContent, "已复制");
 });
 
-test("page-hook.js clears stale playinfo on route change and Player_Dispose", () => {
+test("page-hook.js clears stale playinfo on route change and Player_Dispose, and keeps the video's error in the diagnostics", () => {
   const vm = require("node:vm");
   const takeovers = [];
-  let currentCid = 101, handlers = {};
+  let currentCid = 101, handlers = {}, noticesCurrent = null;
   const fakeVideo = { isConnected: true, addEventListener() {}, buffered: { length: 0 } };
   const playerObj = {
     getManifest: () => ({ bvid: "BV1xx", cid: currentCid }),
@@ -481,10 +481,11 @@ test("page-hook.js clears stale playinfo on route change and Player_Dispose", ()
     },
     __BILI_CDN_RESOLVER_FACTORY__: noopFactory,
     __BILI_IDM_DOWNLOADER_FACTORY__: noopFactory,
+    __BTR_RUNTIME_NOTICES__: { configure() {}, attach(_video, _route, _session, isCurrent) { noticesCurrent = isCurrent; }, detach() {} },
     __BILI_NATIVE_RANGE_PLAYER_FACTORY__: {
       supports: () => true,
       createNativePlayer(opts) {
-        takeovers.push({ cid: currentCid, playinfo: opts.playinfo });
+        takeovers.push({ cid: currentCid, playinfo: opts.playinfo, onState: opts.onState });
         return { video: fakeVideo, transportActive: true, applySettings() {}, updatePlayinfo() {}, destroy() {} };
       }
     }
@@ -498,6 +499,11 @@ test("page-hook.js clears stale playinfo on route change and Player_Dispose", ()
   for (const fn of handlers.Player_PlayUrl_Done || []) fn({ detail: playinfo1 });
   assert.equal(takeovers.length, 1);
   assert.equal(takeovers[0].playinfo, playinfo1);
+  // The transport reports the video's error before the notices hear the event; it must still count.
+  takeovers[0].onState({ playerState: "error" });
+  assert.equal(noticesCurrent(), true, "the video's error event is still recorded");
+  takeovers[0].onState({ playerState: "native-fallback" });
+  assert.equal(noticesCurrent(), false);
 
   // Switch to cid 202 before new playinfo arrives: must NOT take over with playinfo1.
   currentCid = 202;
@@ -700,4 +706,15 @@ test("diagnostics include __BTR_MAC_VERSION__ alongside base version in player-s
   for (const fn of copyBtn.listeners.click || []) fn({ stopPropagation() {} });
   await new Promise(r => setImmediate(r));
   assert.equal(capturedLive?.btr?.version, "2026.12.3.1 (base 2026.11.15.1-d1)");
+});
+
+test("the desktop diagnostics do not mark the compatibility mode as a changed setting", () => {
+  const vm = require("node:vm");
+  const ctx = vm.createContext({ console });
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../shared/diagnostic-report.js"), "utf8"), ctx);
+  const takeoverLine = host => ctx.__BTR_DIAGNOSTIC_REPORT__.render({ capturedAt: 0, timeOrigin: 0, now: 0, btr: { version: "x", host }, settings: { enabled: true, takeover: "compat" } })
+    .split("\n").find(line => /^\s*takeover\b/.test(line));
+  assert.match(takeoverLine("desktop"), /compat$/);
+  assert.match(takeoverLine("userscript"), /compat \*$/, "the browser version's default stays full");
 });

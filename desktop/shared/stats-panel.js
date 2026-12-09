@@ -27,6 +27,8 @@
   const CSS = `
     .layer { width: 100%; height: 100%; container-type: size; }
     .panel { position: absolute; top: 10px; left: 10px; box-sizing: border-box; width: 596px; max-width: calc(100% - 20px); max-height: calc(100% - 80px); overflow: auto; padding-bottom: 15px; border-radius: 4px; background: rgba(33, 33, 33, .9); color: #fff; font: 12px/18px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; text-align: left; pointer-events: auto; user-select: none; -webkit-user-select: none; scrollbar-width: thin; }
+    /* macOS port: scrollbar-width needs Chrome 121; the client has 108. */
+    .panel::-webkit-scrollbar { width: 6px; height: 6px; } .panel::-webkit-scrollbar-thumb { border-radius: 3px; background: rgba(255, 255, 255, .3); } .panel::-webkit-scrollbar-corner { background: transparent; }
     /* No room for it in the mini player. */
     @container (max-width: 480px) or (max-height: 260px) { .panel { display: none; } }
     h2 { margin: 0; border-bottom: 1px solid rgba(255, 255, 255, .1); font-size: 16px; font-weight: 400; line-height: 40px; text-align: center; }
@@ -141,6 +143,8 @@
     // Another video (and the first look): its minute and its nodes start anew.
     if (data.route !== route) {
       route = data.route;
+      // macOS port: the counters are not reset per video, so the first look only notes them.
+      seen = null;
       speeds = [];
       buffers = [];
       recent = [];

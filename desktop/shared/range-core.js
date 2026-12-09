@@ -98,20 +98,24 @@
       get(key, start, end) {
         const file = files.get(key);
         if (!file || !(end >= start) || end >= file.total) return null;
-        const output = new Uint8Array(end - start + 1), used = [];
+        // macOS port: find the pieces first, so a miss allocates nothing.
+        const used = [];
         let at = start;
         for (const piece of file.pieces) {
           if (piece.end < at) continue;
           if (piece.start > at) return null;
           const to = Math.min(piece.end, end);
-          output.set(piece.bytes.subarray(at - piece.start, to - piece.start + 1), at - start);
-          used.push(piece);
+          used.push([piece, at, to]);
           at = to + 1;
           if (at > end) break;
         }
         if (at <= end) return null;
+        const output = new Uint8Array(end - start + 1);
         clock += 1;
-        for (const piece of used) piece.used = clock;
+        for (const [piece, from, to] of used) {
+          output.set(piece.bytes.subarray(from - piece.start, to - piece.start + 1), from - start);
+          piece.used = clock;
+        }
         return { bytes: output, total: file.total };
       },
       put(key, start, bytes, total) {
@@ -215,6 +219,7 @@
       // 音频加速: switched off, only the video is sped up. The full takeover then fetches the
       // audio as one piece over one connection; the compatibility mode leaves it to Bilibili.
       audioAcceleration: source.audioAcceleration !== false,
+      smoothQualitySwitch: source.smoothQualitySwitch !== false,
       // 自动清晰度的最高档: the best quality 自动 may choose in the full takeover; 0 for no limit.
       autoQualityMax: [32, 64, 80, 116, 120].includes(Number(source.autoQualityMax)) ? Number(source.autoQualityMax) : 0
     };
